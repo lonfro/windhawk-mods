@@ -2,7 +2,7 @@
 // @id              agenda-in-calendar-view
 // @name            Agenda in Calendar View
 // @description     Show events in the calendar of the Notification Centre, like in Windows 10
-// @version         1.4
+// @version         1.5
 // @author          lonfro
 // @github          https://github.com/lonfro
 // @include         ShellExperienceHost.exe
@@ -30,7 +30,15 @@ The details shown include:
 - Event description
 - Location
 - Starting and ending time
-- URL
+- Event URL (when provided, click the event name to open it)
+
+Links and descriptions:
+
+- Links in the event description are displayed as clickable `URL` labels. The event URL is accessed through the event name instead of being shown separately.
+- Left-click a link or clickable event name to open its original URL.
+- Right-click to open the **Copy link** context menu, or middle-click to copy the full URL directly to the clipboard.
+- After copying, the link is highlighted in green for 1 second, without changing the card layout.
+- Line breaks in descriptions are preserved; empty and whitespace-only lines are omitted.
 
 ## Additional features
 **Additional features include:**
@@ -248,12 +256,14 @@ For an iCloud calendar that updates automatically:
 
 
 
+#include <winrt/Windows.ApplicationModel.DataTransfer.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Globalization.h>
 #include <winrt/Windows.System.UserProfile.h>
 #include <winrt/Windows.System.h>
 #include <winrt/Windows.UI.Core.h>
+#include <winrt/Windows.UI.Input.h>
 #include <winrt/Windows.UI.Text.h>
 #include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
@@ -1489,10 +1499,6 @@ std::vector<CalendarEvent> ParseIcs(const std::wstring& icsContent) {
             currentEvent.location = UnescapeIcsText(valPart);
         } else if (key == L"DESCRIPTION") {
             currentEvent.notes = UnescapeIcsText(valPart);
-            for (auto& ch : currentEvent.notes) {
-                if (ch == L'\r' || ch == L'\n')
-                    ch = L' ';
-            }
         } else if (key == L"URL") {
             std::wstring u = TrimW(valPart);
             if (HttpSchemeLength(u) != 0) {
@@ -2469,7 +2475,7 @@ void AppendDescriptionText(DescriptionContent& content, std::wstring_view text) 
     }
 }
 
-DescriptionContent ParseDescription(std::wstring_view raw, std::wstring_view eventUrl) {
+DescriptionContent ParseDescription(std::wstring_view raw) {
     DescriptionContent content;
     std::optional<DescriptionLink> anchor;
     auto appendText = [&](std::wstring_view text) {
@@ -2533,14 +2539,100 @@ DescriptionContent ParseDescription(std::wstring_view raw, std::wstring_view eve
     appendText(raw.substr(textStart));
     closeAnchor();
 
-    if (HttpSchemeLength(eventUrl) != 0 &&
-        std::none_of(content.links.begin(), content.links.end(),
-                     [eventUrl](auto const& link) { return link.url == eventUrl; })) {
-        if (!content.text.empty() && !std::iswspace(content.text.back())) content.text += L' ';
-        content.links.push_back({content.text.size(), eventUrl.size(), std::wstring(eventUrl)});
-        content.text += eventUrl;
-    }
     return content;
+}
+
+// If the same event URL also occurs in the description, remove it without
+// changing the offsets of the other hyperlinks or leaving empty lines at the end.
+void RemoveEventTitleUrl(DescriptionContent& content, std::wstring_view eventUrl) {
+    if (eventUrl.empty()) return;
+    for (size_t i = content.links.size(); i > 0; --i) {
+        const size_t index = i - 1;
+        auto const& link = content.links[index];
+        if (link.url != eventUrl) continue;
+
+        size_t start = link.offset;
+        size_t end = start + link.length;
+        const size_t leftLimit = index == 0 ? 0 :
+            content.links[index - 1].offset + content.links[index - 1].length;
+        const size_t rightLimit = index + 1 == content.links.size() ?
+            content.text.size() : content.links[index + 1].offset;
+        size_t left = start;
+        size_t right = end;
+        while (left > leftLimit && std::iswspace(content.text[left - 1])) --left;
+        while (right < rightLimit && std::iswspace(content.text[right])) ++right;
+
+        if (right == content.text.size() || left == 0) {
+            start = left;
+            end = right;
+        } else if (left < start && right > end) {
+            // Preserve a line break rather than a space if either side has one.
+            const auto before = std::wstring_view(content.text).substr(left, start - left);
+            const auto after = std::wstring_view(content.text).substr(end, right - end);
+            if (before.find_first_of(L"\r\n") != std::wstring_view::npos &&
+                after.find_first_of(L"\r\n") == std::wstring_view::npos) {
+                end = right;
+            } else {
+                start = left;
+            }
+        }
+
+        const size_t removed = end - start;
+        content.text.erase(start, removed);
+        content.links.erase(content.links.begin() + index);
+        for (size_t j = index; j < content.links.size(); ++j) {
+            content.links[j].offset -= removed;
+        }
+    }
+}
+
+// Shorten only the displayed labels; keep the original navigation targets.
+void ShortenDescriptionLinks(DescriptionContent& content) {
+    if (content.links.empty()) return;
+
+    constexpr std::wstring_view label = L"URL";
+    std::wstring shortened;
+    size_t cursor = 0;
+    for (auto& link : content.links) {
+        const size_t originalEnd = link.offset + link.length;
+        shortened.append(content.text, cursor, link.offset - cursor);
+        link.offset = shortened.size();
+        link.length = label.size();
+        shortened += label;
+        cursor = originalEnd;
+    }
+    shortened.append(content.text, cursor, std::wstring::npos);
+    content.text = std::move(shortened);
+}
+
+// Discard empty and whitespace-only display lines after shortening hyperlinks.
+void RemoveBlankDescriptionLines(DescriptionContent& content) {
+    std::wstring compact;
+    compact.reserve(content.text.size());
+    size_t linkIndex = 0;
+    for (size_t start = 0; start < content.text.size();) {
+        size_t end = content.text.find_first_of(L"\r\n", start);
+        if (end == std::wstring::npos) end = content.text.size();
+        const auto line = std::wstring_view(content.text).substr(start, end - start);
+        const bool blank = std::all_of(line.begin(), line.end(), [](wchar_t ch) {
+            return std::iswspace(ch) || ch == L'\u00A0';
+        });
+        if (!blank) {
+            if (!compact.empty()) compact += L'\n';
+            const size_t newStart = compact.size();
+            compact += line;
+            while (linkIndex < content.links.size() && content.links[linkIndex].offset < end) {
+                auto& link = content.links[linkIndex++];
+                link.offset = newStart + (link.offset - start);
+            }
+        }
+        if (end == content.text.size()) break;
+        start = end + 1;
+        if (content.text[end] == L'\r' && start < content.text.size() && content.text[start] == L'\n') {
+            ++start;
+        }
+    }
+    content.text = std::move(compact);
 }
 
 wuxd::Hyperlink MakeDescriptionLink(std::wstring_view labelText) {
@@ -2551,6 +2643,256 @@ wuxd::Hyperlink MakeDescriptionLink(std::wstring_view labelText) {
     link.UnderlineStyle(wuxd::UnderlineStyle::None);
     link.Inlines().Append(label);
     return link;
+}
+
+// Hit-test the actual inline glyphs, rather than the whole TextBlock.
+// A TextPointer rectangle can be a zero-width caret, so use both edges
+// of each character. This also handles links wrapped across multiple lines.
+bool LinkContainsPoint(wuxd::Hyperlink const& link, wf::Point const& point) {
+    constexpr auto forward = wuxd::LogicalDirection::Forward;
+    constexpr auto backward = wuxd::LogicalDirection::Backward;
+    for (auto const& child : link.Inlines()) {
+        auto run = child.try_as<wuxd::Run>();
+        if (!run) continue;
+        auto start = run.ContentStart();
+        auto end = run.ContentEnd();
+        if (!start || !end) continue;
+        const int32_t count = end.Offset() - start.Offset();
+        for (int32_t i = 0; i < count; ++i) {
+            auto a = start.GetPositionAtOffset(i, forward);
+            auto b = start.GetPositionAtOffset(i + 1, forward);
+            if (!a || !b) continue;
+            const auto left = a.GetCharacterRect(forward);
+            const auto right = b.GetCharacterRect(backward);
+            if (left.Height <= 0 || right.Height <= 0) continue;
+            // Do not create a hit rectangle spanning two different lines.
+            const float top = std::max(left.Y, right.Y);
+            const float bottom = std::min(left.Y + left.Height, right.Y + right.Height);
+            if (bottom <= top) continue;
+            const float x1 = std::min(left.X, right.X);
+            const float x2 = std::max(left.X + left.Width, right.X + right.Width);
+            if (x2 > x1 && point.X >= x1 && point.X < x2 &&
+                point.Y >= top && point.Y < bottom) return true;
+        }
+    }
+    return false;
+}
+
+wuxd::Hyperlink LinkAtPoint(wuxc::TextBlock const& text, wf::Point const& point) {
+    // Inspect the current inlines on every invocation, so that Show more/less
+    // and width-dependent previews cannot leave stale URL hit targets.
+    for (auto const& item : text.Inlines()) {
+        auto link = item.try_as<wuxd::Hyperlink>();
+        if (!link) continue;
+        auto uri = link.NavigateUri();
+        if (!uri) continue;  // Show more/less is not a navigation link.
+        if (LinkContainsPoint(link, point)) return link;
+    }
+    return nullptr;
+}
+
+bool CopyCalendarLink(winrt::hstring const& url) {
+    if (url.empty()) return false;
+    try {
+        namespace dt = winrt::Windows::ApplicationModel::DataTransfer;
+        auto package = dt::DataPackage();
+        package.SetText(url);
+        dt::Clipboard::SetContent(package);
+        // Persist the copied text after the notification center is closed.
+        try { dt::Clipboard::Flush(); }
+        catch (...) { Wh_Log(L"Could not persist calendar link in clipboard"); }
+        return true;
+    } catch (...) {
+        Wh_Log(L"Could not copy calendar link to clipboard");
+        return false;
+    }
+}
+
+// TextHighlighter indices count text characters, not TextPointer element offsets.
+// These TextBlocks contain only Runs, LineBreaks and Hyperlinks with Run labels.
+int32_t CalendarInlineLength(wuxd::Inline const& item) {
+    if (auto run = item.try_as<wuxd::Run>()) {
+        return static_cast<int32_t>(run.Text().size());
+    }
+    if (item.try_as<wuxd::LineBreak>()) return 1;
+    if (auto link = item.try_as<wuxd::Hyperlink>()) {
+        int32_t length = 0;
+        for (auto const& child : link.Inlines()) length += CalendarInlineLength(child);
+        return length;
+    }
+    return 0;
+}
+
+std::optional<wuxd::TextRange> CalendarLinkRange(wuxc::TextBlock const& text,
+                                                wuxd::Hyperlink const& target) {
+    if (!target) return std::nullopt;
+    int32_t offset = 0;
+    for (auto const& item : text.Inlines()) {
+        const int32_t length = CalendarInlineLength(item);
+        if (item.try_as<wuxd::Hyperlink>() == target && length > 0) {
+            wuxd::TextRange range{};
+            range.StartIndex = offset;
+            range.Length = length;
+            return range;
+        }
+        offset += length;
+    }
+    return std::nullopt;
+}
+
+struct CalendarLinkMenu {
+    wuxc::TextBlock text{nullptr};
+    wuxc::MenuFlyout menu{nullptr};
+    wuxc::MenuFlyoutItem copyItem{nullptr};
+    wf::IInspectable requested{nullptr};
+    wf::IInspectable middlePressed{nullptr};
+    wux::UIElement::ContextCanceled_revoker canceled;
+    wuxc::MenuFlyoutItem::Click_revoker copyClick;
+    winrt::hstring url;
+    wuxd::Hyperlink menuLink{nullptr};
+    wuxd::TextHighlighter copyHighlight{nullptr};
+    wux::DispatcherTimer highlightTimer{nullptr};
+    wux::DispatcherTimer::Tick_revoker highlightTick;
+    bool registered = false;
+    bool middleRegistered = false;
+
+    void ClearCopyHighlight() {
+        if (highlightTimer) {
+            try { highlightTimer.Stop(); } catch (...) {}
+        }
+        if (copyHighlight) {
+            try {
+                auto highlights = text.TextHighlighters();
+                uint32_t index = 0;
+                if (highlights.IndexOf(copyHighlight, index)) highlights.RemoveAt(index);
+            } catch (...) {}
+            copyHighlight = nullptr;
+        }
+    }
+
+    void ShowCopyHighlight(wuxd::Hyperlink const& link,
+                           std::weak_ptr<CalendarLinkMenu> const& weak) {
+        try {
+            ClearCopyHighlight();
+            // A Show more/less or resize may have replaced the clicked inline.
+            auto range = CalendarLinkRange(text, link);
+            if (!range) return;
+            if (!highlightTimer) {
+                highlightTimer = wux::DispatcherTimer();
+                highlightTimer.Interval(std::chrono::milliseconds(1000));
+                highlightTick = highlightTimer.Tick(winrt::auto_revoke,
+                    [weak](auto const&, auto const&) {
+                        if (auto state = weak.lock()) state->ClearCopyHighlight();
+                    });
+            }
+            const bool dark = IsDarkTheme(text);
+            using winrt::Windows::UI::Color;
+            copyHighlight = wuxd::TextHighlighter();
+            copyHighlight.Background(wuxm::SolidColorBrush(dark
+                ? Color{255, 35, 92, 53} : Color{255, 205, 239, 213}));
+            copyHighlight.Foreground(wuxm::SolidColorBrush(dark
+                ? Color{255, 181, 246, 193} : Color{255, 24, 77, 40}));
+            copyHighlight.Ranges().Append(*range);
+            text.TextHighlighters().Append(copyHighlight);
+            highlightTimer.Start();
+        } catch (...) {
+            ClearCopyHighlight();
+            Wh_Log(L"Could not highlight copied calendar link");
+        }
+    }
+
+    ~CalendarLinkMenu() {
+        ClearCopyHighlight();
+        highlightTick.revoke();
+        // The callbacks belong to the injected mod. Revoke them before the
+        // agenda is rebuilt or the mod is unloaded, even if a flyout is open.
+        if (registered) {
+            try { text.RemoveHandler(wux::UIElement::ContextRequestedEvent(), requested); }
+            catch (...) {}
+        }
+        if (middleRegistered) {
+            try { text.RemoveHandler(wux::UIElement::PointerPressedEvent(), middlePressed); }
+            catch (...) {}
+        }
+        canceled.revoke();
+        copyClick.revoke();
+        if (menu) {
+            try { menu.Hide(); } catch (...) {}
+        }
+    }
+};
+
+[[clang::no_destroy]] std::optional<std::vector<std::shared_ptr<CalendarLinkMenu>>> g_calendarLinkMenus;
+
+void EnableCalendarLinkCopy(wuxc::TextBlock const& text) {
+    try {
+        auto state = std::make_shared<CalendarLinkMenu>();
+        state->text = text;
+        state->menu = wuxc::MenuFlyout();
+        state->copyItem = wuxc::MenuFlyoutItem();
+        state->copyItem.Text(PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN
+            ? L"\u041a\u043e\u043f\u0438\u0440\u043e\u0432\u0430\u0442\u044c \u0441\u0441\u044b\u043b\u043a\u0443" : L"Copy link");
+        state->menu.Items().Append(state->copyItem);
+        std::weak_ptr<CalendarLinkMenu> weak = state;
+        state->copyClick = state->copyItem.Click(winrt::auto_revoke,
+            [weak](auto const&, auto const&) {
+                if (auto state = weak.lock()) {
+                    if (CopyCalendarLink(state->url)) {
+                        state->ShowCopyHighlight(state->menuLink, weak);
+                    }
+                }
+            });
+        state->requested = winrt::box_value(wf::TypedEventHandler<wux::UIElement, wuxi::ContextRequestedEventArgs>(
+            [weak](auto const&, wuxi::ContextRequestedEventArgs const& args) {
+                if (auto state = weak.lock()) {
+                    try {
+                        wf::Point point{};
+                        if (!args.TryGetPosition(state->text, point)) return;
+                        auto link = LinkAtPoint(state->text, point);
+                        if (!link) return;
+                        state->url = link.NavigateUri().RawUri();
+                        state->menuLink = link;
+                        state->menu.ShowAt(state->text, point);
+                        args.Handled(true);
+                    } catch (...) {
+                        Wh_Log(L"Could not show calendar link context menu");
+                    }
+                }
+            }));
+        state->canceled = text.ContextCanceled(winrt::auto_revoke,
+            [weak](auto const&, auto const&) {
+                if (auto state = weak.lock()) {
+                    try { state->menu.Hide(); } catch (...) {}
+                }
+            });
+        text.AddHandler(wux::UIElement::ContextRequestedEvent(), state->requested, true);
+        state->registered = true;
+        // Middle-click copies the URL immediately, without opening a flyout.
+        state->middlePressed = winrt::box_value(wuxi::PointerEventHandler(
+            [weak](auto const&, wuxi::PointerRoutedEventArgs const& args) {
+                if (auto state = weak.lock()) {
+                    try {
+                        auto point = args.GetCurrentPoint(state->text);
+                        if (point.Properties().PointerUpdateKind() !=
+                            winrt::Windows::UI::Input::PointerUpdateKind::MiddleButtonPressed) return;
+                        auto link = LinkAtPoint(state->text, point.Position());
+                        if (!link) return;
+                        args.Handled(true);
+                        if (CopyCalendarLink(link.NavigateUri().RawUri())) {
+                            state->ShowCopyHighlight(link, weak);
+                        }
+                    } catch (...) {
+                        Wh_Log(L"Could not copy calendar link on middle-click");
+                    }
+                }
+            }));
+        text.AddHandler(wux::UIElement::PointerPressedEvent(), state->middlePressed, true);
+        state->middleRegistered = true;
+        if (!g_calendarLinkMenus) g_calendarLinkMenus.emplace();
+        g_calendarLinkMenus->push_back(std::move(state));
+    } catch (...) {
+        Wh_Log(L"Could not enable calendar link copying");
+    }
 }
 
 wuxd::Run MakeDescriptionRun(wuxc::TextBlock const& text, winrt::hstring const& content) {
@@ -2566,12 +2908,26 @@ wuxd::Run MakeDescriptionRun(wuxc::TextBlock const& text, winrt::hstring const& 
 
 void SetDescriptionInlines(wuxc::TextBlock const& text, DescriptionContent const& content,
                            size_t length, bool setNavigateUri = true) {
+    // Any copied-link highlight belongs to the old inline text ranges.
+    if (setNavigateUri) text.TextHighlighters().Clear();
     auto inlines = text.Inlines();
     inlines.Clear();
     const std::wstring_view description = content.text;
     auto appendText = [&](size_t offset, size_t count) {
-        if (count != 0) {
-            inlines.Append(MakeDescriptionRun(text, winrt::hstring(description.substr(offset, count))));
+        // Preserve explicit line breaks between hyperlinks as XAML inlines.
+        const size_t end = offset + count;
+        while (offset < end) {
+            size_t next = description.find_first_of(L"\r\n", offset);
+            if (next == std::wstring_view::npos || next >= end) next = end;
+            if (next > offset) {
+                inlines.Append(MakeDescriptionRun(text, winrt::hstring(description.substr(offset, next - offset))));
+            }
+            if (next == end) break;
+            inlines.Append(wuxd::LineBreak());
+            offset = next + 1;
+            if (description[next] == L'\r' && offset < end && description[offset] == L'\n') {
+                ++offset;
+            }
         }
     };
     size_t offset = 0;
@@ -2682,7 +3038,14 @@ struct EventDescription {
         auto probeShowMore = MakeDescriptionLink(kShowMoreLabel);
         auto setPreview = [&](wuxc::TextBlock const& target, size_t length,
                               wuxd::Hyperlink const& toggle, bool setNavigateUri) {
-            const size_t prefixLength = DescriptionPrefixLength(content.text, length);
+            size_t prefixLength = DescriptionPrefixLength(content.text, length);
+            for (const auto& link : content.links) {
+                if (link.offset >= prefixLength) break;
+                if (prefixLength < link.offset + link.length) {
+                    prefixLength = DescriptionPrefixLength(content.text, link.offset);
+                    break;
+                }
+            }
             SetDescriptionInlines(target, content, prefixLength, setNavigateUri);
             auto inlines = target.Inlines();
             if (prefixLength != 0) {
@@ -2716,6 +3079,7 @@ wuxc::TextBlock CreateEventDescription(DescriptionContent content, int maxLines)
     text.TextWrapping(wux::TextWrapping::Wrap);
     text.IsTextSelectionEnabled(true);
     ShowFullDescription(text, content);
+    if (!content.links.empty()) EnableCalendarLinkCopy(text);
     if (maxLines <= 0) return text;
 
     text.MaxLines(maxLines);
@@ -2766,6 +3130,7 @@ void RestoreCalendarContent() {
     UnregisterFocusSessionControl();
     RestoreFlyoutViewport();
     RestoreNotificationCenterCollapse();
+    g_calendarLinkMenus.reset();
     g_eventDescriptions.reset();
 
     if (m_focusSessionControl) {
@@ -2880,6 +3245,7 @@ void RestoreCalendarContent() {
 
 void PopulateItemsControl(std::vector<CalendarEvent> const& events) {
     if (!m_itemsControl) return;
+    g_calendarLinkMenus.reset();
     g_eventDescriptions.reset();
     m_itemsControl.Items().Clear();
 
@@ -2972,17 +3338,43 @@ void PopulateItemsControl(std::vector<CalendarEvent> const& events) {
         wuxc::Grid::SetColumn(detailsColumn, detailsIndex);
         eventGrid.Children().Append(detailsColumn);
 
-        auto nameTb = wuxc::TextBlock();
-        nameTb.Text(winrt::hstring(ev.name));
-        nameTb.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
-        nameTb.TextWrapping(wux::TextWrapping::Wrap);
-        nameTb.IsTextSelectionEnabled(true);
-        detailsColumn.Children().Append(nameTb);
-
         std::wstring detailsText = ev.location;
         if (!detailsText.empty() && !ev.notes.empty()) detailsText += L" - ";
         detailsText += ev.notes;
-        auto description = ParseDescription(detailsText, ev.url);
+        auto description = ParseDescription(detailsText);
+        const auto eventUrl = HttpSchemeLength(ev.url) != 0 ? ev.url : std::wstring{};
+
+        auto nameTb = wuxc::TextBlock();
+        nameTb.FontWeight(winrt::Windows::UI::Text::FontWeights::SemiBold());
+        nameTb.TextWrapping(wux::TextWrapping::Wrap);
+
+        bool titleIsLink = false;
+        if (!eventUrl.empty() && !ev.name.empty()) {
+            try {
+                auto link = MakeDescriptionLink(ev.name);
+                link.NavigateUri(wf::Uri(winrt::hstring(eventUrl)));
+                link.FontWeight(nameTb.FontWeight());
+                // Keep the original title color, including light/dark themes.
+                if (auto foreground = nameTb.Foreground()) {
+                    link.Foreground(foreground);
+                }
+                nameTb.Inlines().Append(link);
+                titleIsLink = true;
+            } catch (...) {
+                Wh_Log(L"Could not create event title hyperlink");
+            }
+        }
+        if (titleIsLink) {
+            RemoveEventTitleUrl(description, eventUrl);
+        } else {
+            nameTb.Text(winrt::hstring(ev.name));
+        }
+        nameTb.IsTextSelectionEnabled(!titleIsLink);
+        if (titleIsLink) EnableCalendarLinkCopy(nameTb);
+        detailsColumn.Children().Append(nameTb);
+
+        ShortenDescriptionLinks(description);
+        RemoveBlankDescriptionLines(description);
         if (!description.text.empty()) {
             detailsColumn.Children().Append(
                 CreateEventDescription(std::move(description), g_settings.maxDescriptionLines));
